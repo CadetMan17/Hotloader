@@ -1,0 +1,12 @@
+{
+	"title": "TBH Workshop & Addon Hotloader",
+	"type": "tool",
+	"tags": [
+		"build",
+		"fun"
+	],
+	"ignore": [
+		"*.md",
+		"*.git*"
+	]
+}
