@@ -1,4 +1,4 @@
-# TBH Hotloader (v1.2.0 — Modular Edition)
+# Hotloader (v1.2.0)
 
 A modular Garry's Mod Workshop & Addon Hotloader engineered for mid-game loading, clean sandboxing, ULib/ULX compatibility, and live inspection/editing without restarting the server or client.
 
