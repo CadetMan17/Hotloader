@@ -361,6 +361,7 @@ do
         -- registration tracking
         bundle.ListKeys, bundle.ListValues = bundle.ListKeys or {}, bundle.ListValues or {}
         bundle.ConCommands, bundle.NetNames = bundle.ConCommands or {}, bundle.NetNames or {}
+        bundle.ConCommandSet, bundle.NetNameSet = bundle.ConCommandSet or {}, bundle.NetNameSet or {}
         bundle.CVarCallbacks, bundle.PropertyNames = bundle.CVarCallbacks or {}, bundle.PropertyNames or {}
 
         local listSandbox = setmetatable({}, { __index = list })
@@ -380,7 +381,13 @@ do
         local concommandSandbox = setmetatable({}, { __index = concommand })
 
         function concommandSandbox.Add(name, ...)
-            if isstring(name) then bundle.ConCommands[#bundle.ConCommands + 1] = name end
+            if isstring(name) then
+                local low = string_lower(name)
+                if not bundle.ConCommandSet[low] then
+                    bundle.ConCommandSet[low] = true
+                    bundle.ConCommands[#bundle.ConCommands + 1] = low
+                end
+            end
             return concommand.Add(name, ...)
         end
 
@@ -389,7 +396,13 @@ do
         local netSandbox = setmetatable({}, { __index = net })
 
         function netSandbox.Receive(name, ...)
-            if isstring(name) then bundle.NetNames[#bundle.NetNames + 1] = name end
+            if isstring(name) then
+                local low = string_lower(name)
+                if not bundle.NetNameSet[low] then
+                    bundle.NetNameSet[low] = true
+                    bundle.NetNames[#bundle.NetNames + 1] = low
+                end
+            end
             return net.Receive(name, ...)
         end
 
@@ -1315,10 +1328,28 @@ do
             end)
         end
 
-        for _, name in ipairs(self.ConCommands or {}) do pcall(concommand.Remove, name) end
+        local function OtherBundleOwns(fieldSet, key)
+            for _, other in pairs(TBH.Bundles or {}) do
+                if other ~= self and istable(other) and not other.Unloaded then
+                    local set = other[fieldSet]
+                    if istable(set) and set[key] then return true end
+                end
+            end
+            return false
+        end
+
+        for _, name in ipairs(self.ConCommands or {}) do
+            local low = string_lower(name)
+            if not OtherBundleOwns("ConCommandSet", low) then
+                pcall(concommand.Remove, name)
+            end
+        end
 
         for _, name in ipairs(self.NetNames or {}) do
-            if istable(net.Receivers) then net.Receivers[string_lower(name)] = nil end
+            local low = string_lower(name)
+            if istable(net.Receivers) and not OtherBundleOwns("NetNameSet", low) then
+                net.Receivers[low] = nil
+            end
         end
 
         for _, c in ipairs(self.CVarCallbacks or {}) do

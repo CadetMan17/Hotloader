@@ -364,6 +364,7 @@ function TBH.RequestBatchHotload(items, label)
                 TBH.Client.Known[wsid].unloaded = nil
                 TBH.Client.Known[wsid].requested = true
                 TBH.Client.Known[wsid].time = os.time()
+                TBH.Client.Known[wsid].autoForce = 0
             end
             TBH.FetchAddonMeta(wsid)
         end

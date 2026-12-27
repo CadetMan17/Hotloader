@@ -24,6 +24,7 @@ local ULibCompat = TBH.Compat.ULib or {
         loadedModules = {},
         rpcBuffered = 0,
         rpcFlushed = 0,
+        ulxDoneLoadingFired = false,
     },
     HookSandboxes = setmetatable({}, { __mode = "k" }),
     PendingSync = setmetatable({}, { __mode = "k" }),
@@ -604,9 +605,15 @@ function ULibCompat.HookClientRPC()
                     q = {}
                     ULibCompat.PendingRPCs[p] = q
                 end
-                if #q < 256 then
+                if #q < 8192 then
                     q[#q + 1] = { fn = fn, args = args, nargs = nargs }
                     ULibCompat.State.rpcBuffered = (ULibCompat.State.rpcBuffered or 0) + 1
+                else
+                    -- never drop silently: a missing XGUI chunk leaves the menu on "Waiting for server"
+                    ULibCompat.State.rpcDropped = (ULibCompat.State.rpcDropped or 0) + 1
+                    if ULibCompat.State.rpcDropped == 1 then
+                        TBH.LogError("ULib deferred clientRPC queue overflow for " .. tostring(p) .. " - dropping RPCs")
+                    end
                 end
             elseif IsValid(p) and p:IsPlayer() and not p:IsBot() then
                 readyTargets[#readyTargets + 1] = p
@@ -636,7 +643,10 @@ end
 
 function ULibCompat.MarkClientsPending(bundle)
     if not SERVER or not istable(bundle) or not bundle.WSID then return end
-    if not (bundle.IsULibAddon or bundle.IsULXAddon or istable(_G.ULib) or istable(_G.ulx)) then return end
+    -- Only ULib/ULX bundles may pause ULib RPC delivery.  (This used to also trigger for ANY
+    -- bundle once ULib existed, which buffered/delayed every ULib RPC - including XGUI's data
+    -- chunks - for 20s after each unrelated hotload.)
+    if not (bundle.IsULibAddon or bundle.IsULXAddon) then return end
 
     ULibCompat.HookClientRPC()
 
@@ -652,23 +662,86 @@ function ULibCompat.MarkClientsPending(bundle)
 end
 
 local function EnsureSPServerAuthed(ply)
-    if not (SERVER and game.SinglePlayer() and IsValid(ply)) then return end
+    if not (SERVER and IsValid(ply)) then return end
     if not (istable(_G.ULib) and istable(_G.ULib.ucl) and istable(_G.ULib.ucl.authed)) then return end
 
     local authed = _G.ULib.ucl.authed
     local uid = ply:UniqueID()
-    local fallback = _G.ULib.DEFAULT_GRANT_ACCESS or { allow = {}, deny = {}, group = "superadmin" }
+    local fallback = { allow = {}, deny = {}, group = "superadmin", name = ply:Nick() }
 
-    -- Client ulib/shared/sh_ucl.lua hardcodes unique_id = "1" in Singleplayer.
-    -- Ensure both ply:UniqueID() and "1" exist in ucl.authed so initClientUCL syncs cleanly.
-    if uid ~= nil and uid ~= "1" then
-        if authed["1"] == nil then
-            authed["1"] = authed[uid] or fallback
-        elseif authed[uid] == nil then
-            authed[uid] = authed["1"]
+    if game.SinglePlayer() then
+        -- Client ulib/shared/sh_ucl.lua hardcodes unique_id = "1" in Singleplayer.
+        -- Ensure both ply:UniqueID() and "1" exist in ucl.authed so initClientUCL syncs cleanly.
+        if uid ~= nil and uid ~= "1" then
+            if authed["1"] == nil then
+                authed["1"] = authed[uid] or fallback
+            elseif authed[uid] == nil then
+                authed[uid] = authed["1"]
+            end
+        elseif authed["1"] == nil then
+            authed["1"] = fallback
         end
-    elseif authed["1"] == nil then
-        authed["1"] = fallback
+    elseif ply:IsListenServerHost() and uid ~= nil and not istable(authed[uid]) then
+        -- Non-SP listen server host: if ucl.probe errored or ran before Steam auth settled,
+        -- ensure the host still has a valid UCL entry so ucl.query / XGUI do not fail silently.
+        authed[uid] = fallback
+        TBH.Diag("[ULibCompat] seeded missing listen-host UCL entry for " .. tostring(ply:Nick()))
+    end
+end
+
+local function HasConCommand(name)
+    if not (concommand and isfunction(concommand.GetTable)) then return false end
+    local tbl = concommand.GetTable()
+    return istable(tbl) and tbl[string_lower(name)] ~= nil
+end
+
+local function HasNetReceiver(name)
+    return istable(net) and istable(net.Receivers) and net.Receivers[string_lower(name)] ~= nil
+end
+
+local function SendUCLSnapshotToPlayer(ply)
+    if not (SERVER and IsValid(ply) and not ply:IsBot()) then return end
+    if not (istable(_G.ULib) and istable(_G.ULib.ucl) and istable(_G.ULib.ucl.authed) and istable(_G.ULib.ucl.groups)) then return end
+    if not isfunction(_G.ULib.clientRPC) then return end
+    pcall(_G.ULib.clientRPC, ply, "ULib.ucl.initClientUCL", _G.ULib.ucl.authed, _G.ULib.ucl.groups)
+    pcall(_G.ULib.clientRPC, ply, "hook.Call", _G.ULib.HOOK_UCLCHANGED or "UCLChanged")
+end
+
+local function VerifyULibWiring(bundle)
+    local warnings = {}
+    local st = ULibCompat.GetStatus and ULibCompat.GetStatus() or nil
+    if not istable(st) then return end
+
+    if SERVER then
+        if st.ulibLoaded then
+            if not st.hasCmdRoute then warnings[#warnings + 1] = "missing server concommand '_u'" end
+            if not st.hasPlayerSayHook then warnings[#warnings + 1] = "missing PlayerSay hook 'ULib_saycmd'" end
+        end
+        if st.ulxLoaded then
+            if not st.hasCmdULX then warnings[#warnings + 1] = "missing server concommand 'ulx'" end
+            if not st.hasAddUserCmd then warnings[#warnings + 1] = "missing translated command 'ulx adduser'" end
+        end
+        if st.xguiLoaded then
+            if not st.hasMenuSayCmd then warnings[#warnings + 1] = "missing ULib.sayCmds['!menu ']" end
+            if not st.hasXGuiSvCmds then warnings[#warnings + 1] = "missing xgui.cmds['getInstalled']" end
+            if not st.hasCmdXGUI then warnings[#warnings + 1] = "missing server concommand '_xgui'" end
+        end
+    else
+        if st.ulibLoaded and not st.hasURPCReceiver then
+            warnings[#warnings + 1] = "missing client net receiver 'URPC'"
+        end
+        if st.ulxLoaded and not st.hasCmdULX then
+            warnings[#warnings + 1] = "missing client concommand 'ulx'"
+        end
+    end
+
+    if #warnings > 0 then
+        local msg = "[ULibCompat] WARNING (" .. (SERVER and "SERVER" or "CLIENT") .. "): " .. table.concat(warnings, "; ")
+        TBH.Diag(msg)
+        TBH.LogError(msg)
+        if istable(bundle) and isfunction(bundle.Error) then
+            bundle:Error(msg)
+        end
     end
 end
 
@@ -852,8 +925,44 @@ function ULibCompat.OnClientBundleReady(ply, wsid)
                     TBH.Diag("[ULibCompat] ulx.populate ERROR: " .. tostring(errPop))
                 end
             end
+            SendUCLSnapshotToPlayer(ply)
         end
     end)
+end
+
+-- Client: XGUI's getChunk does table.Empty(xgui.data[datatype]) with no nil check.  If the server
+-- sends a data type whose client module never registered (typical after a hotload), the FIRST chunk
+-- errors, xgui.chunkbox:Progress() never runs and the menu sits on "Waiting for server" forever.
+-- This wrapper creates the missing table and always advances the progress bar.
+function ULibCompat.GuardXGUIChunks()
+    if not CLIENT then return end
+    local x = _G.xgui
+    if not (istable(x) and isfunction(x.getChunk)) then return end
+    if x.getChunk == ULibCompat.ChunkGuard then return end
+
+    local orig = x.getChunk
+    ULibCompat.OrigGetChunk = orig
+
+    ULibCompat.ChunkGuard = function(flag, datatype, data)
+        local xg = _G.xgui
+        if istable(xg) and istable(xg.data) and datatype ~= nil and flag ~= 7 and xg.data[datatype] == nil then
+            xg.data[datatype] = {}
+            TBH.Diag("[ULibCompat] xgui.getChunk: created missing xgui.data." .. tostring(datatype))
+        end
+
+        local ok, err = pcall(orig, flag, datatype, data)
+        if not ok then
+            TBH.LogError("xgui.getChunk(" .. tostring(datatype) .. ", flag " .. tostring(flag) .. ") failed: " .. tostring(err))
+            TBH.Diag("[ULibCompat] xgui.getChunk ERROR (" .. tostring(datatype) .. "): " .. tostring(err))
+            -- keep the progress bar moving so the menu can finish loading the remaining data
+            local cb = istable(xg) and xg.chunkbox
+            if xg and xg.expectingdata and cb and isfunction(cb.Progress) then
+                pcall(cb.Progress, cb, datatype)
+            end
+        end
+    end
+
+    x.getChunk = ULibCompat.ChunkGuard
 end
 
 function ULibCompat.SyncPlayers(bundle)
@@ -904,6 +1013,7 @@ function ULibCompat.SyncPlayers(bundle)
 
     if CLIENT then
         ULibCompat.HookClientUCL()
+        ULibCompat.GuardXGUIChunks()
 
         local timerId = "TBH.ULibClientReady." .. tostring(bundle.ID)
         local uclHookId = "TBH.ULibClientReady." .. tostring(bundle.ID)
@@ -927,6 +1037,8 @@ function ULibCompat.SyncPlayers(bundle)
 
             local lp = LocalPlayer()
             if not IsValid(lp) then return false end
+
+            ULibCompat.GuardXGUIChunks()
 
             if not IsClientUCLReady(lp) then
                 if allowSPFallback and game.SinglePlayer() then
@@ -1056,33 +1168,34 @@ function ULibCompat.InstallClientXGUIGuard()
             end
         end
 
+        if not game.SinglePlayer() and IsValid(lp) and istable(_G.ULib) and istable(_G.ULib.ucl) and istable(_G.ULib.ucl.authed) then
+            if not istable(_G.ULib.ucl.authed[lp:UniqueID()]) then
+                TBH.Diag("[ULibCompat] client UCL entry missing on XGUI open - requesting ulib_cl_ready")
+                RunConsoleCommand("ulib_cl_ready")
+            end
+        end
+
         if (not xg.initialized or not IsValid(xg.anchor)) and isfunction(xg.init) and IsValid(lp) then
             TBH.Diag("[ULibCompat] xgui.show/toggle self-healing uninitialized XGUI")
             pcall(xg.init, lp)
         end
 
         if xg.initialized and not xg.isInstalled then
+            TBH.Diag("[ULibCompat] XGUI not marked installed yet - requesting _xgui getInstalled")
             RunConsoleCommand("_xgui", "getInstalled")
         end
 
-        -- Unstick xlib.animRunning if an earlier animation ended abruptly or was left
-        -- boolean `true` while xgui.anchor is still hidden.
+        -- Unstick xlib.animRunning if an earlier animation ended abruptly or left
+        -- xgui.anchor hidden or stuck invisible (alpha < 20).
         local xl = _G.xlib
-        if istable(xl) and IsValid(xg.anchor) and not xg.anchor:IsVisible() then
+        if istable(xl) and IsValid(xg.anchor) and (not xg.anchor:IsVisible() or xg.anchor:GetAlpha() < 20) then
             if xl.animRunning == true or (istable(xl.animRunning) and istable(xl.activeAnims) and #xl.activeAnims == 0) then
                 xl.animRunning = nil
             end
         end
     end
 
-    xg.show = function(tabname)
-        EnsureReadyBeforeShow()
-        local ok, err = pcall(origShow, tabname)
-        if not ok then
-            TBH.LogError("xgui.show failed: " .. tostring(err))
-            TBH.Diag("[ULibCompat] xgui.show ERROR: " .. tostring(err))
-        end
-
+    local function EnsureVisibleAfterOpen()
         if IsValid(xg.anchor) and xg.isInstalled then
             if not xg.anchor:IsVisible() then
                 xg.anchor:SetVisible(true)
@@ -1097,13 +1210,55 @@ function ULibCompat.InstallClientXGUIGuard()
         end
     end
 
+    xg.show = function(tabname)
+        EnsureReadyBeforeShow()
+        local ok, err = pcall(origShow, tabname)
+        if not ok then
+            TBH.LogError("xgui.show failed: " .. tostring(err))
+            TBH.Diag("[ULibCompat] xgui.show ERROR: " .. tostring(err))
+        end
+
+        EnsureVisibleAfterOpen()
+    end
+
     xg.toggle = function(tabname)
         EnsureReadyBeforeShow()
         if not IsValid(xg.anchor) then
             TBH.NotifyLocally("XGUI is still initializing - try !menu again in a moment", 3)
             return
         end
-        return origToggle(tabname)
+
+        -- Avoid calling origToggle() on the same frame as _xgui getInstalled before the server replies.
+        if xg.initialized and not xg.isInstalled and not xg.offlineMode then
+            TBH.NotifyLocally("Connecting XGUI to server...", 2)
+            timer.Simple(0.4, function()
+                if IsValid(xg.anchor) and xg.isInstalled then
+                    xg.show(tabname)
+                else
+                    local okRetry, errRetry = pcall(origToggle, tabname)
+                    if not okRetry then
+                        TBH.LogError("xgui.toggle retry failed: " .. tostring(errRetry))
+                    end
+                end
+            end)
+            return
+        end
+
+        -- If the anchor is marked visible but faded out (alpha < 20), force show instead of hiding.
+        if xg.anchor:IsVisible() and xg.anchor:GetAlpha() < 20 then
+            return xg.show(tabname)
+        end
+
+        local ok, err = pcall(origToggle, tabname)
+        if not ok then
+            TBH.LogError("xgui.toggle failed: " .. tostring(err))
+            TBH.Diag("[ULibCompat] xgui.toggle ERROR: " .. tostring(err))
+            return
+        end
+
+        if IsValid(xg.anchor) and xg.anchor:IsVisible() then
+            EnsureVisibleAfterOpen()
+        end
     end
 
     ULibCompat.GuardedXGUI = xg
@@ -1135,9 +1290,35 @@ function ULibCompat.PostInit(bundle)
                 end
                 if isfunction(other.CallHooks) then
                     pcall(other.CallHooks, other, "Initialize")
+                    if SERVER then
+                        for _, ply in ipairs(player.GetAll()) do
+                            if IsValid(ply) then
+                                pcall(other.CallHooks, other, "PlayerAuthed", ply, ply:SteamID(), tostring(ply:UniqueID()))
+                                pcall(other.CallHooks, other, "PlayerInitialSpawn", ply, false)
+                            end
+                        end
+                    end
                 end
                 ULibCompat.SyncPlayers(other)
             end
+        end
+    end
+
+    -- Track ulx.HOOK_ULXDONELOADING so listen servers never leave XGUI_PostInitServer unexecuted.
+    if SERVER and istable(_G.ulx) and isstring(_G.ulx.HOOK_ULXDONELOADING) and _G.hook and isfunction(_G.hook.Add) then
+        local doneEvent = _G.ulx.HOOK_ULXDONELOADING
+        _G.hook.Add(doneEvent, "TBH.ULXDoneLoadingTrack", function()
+            ULibCompat.State.ulxDoneLoadingFired = true
+        end, _G.HOOK_MONITOR_HIGH or -2)
+
+        if not ULibCompat.State.ulxDoneLoadingFired then
+            timer.Simple(1.5, function()
+                if not ULibCompat.State.ulxDoneLoadingFired and istable(_G.ulx) and isfunction(_G.hook.Call) then
+                    TBH.Diag("[ULibCompat] firing deferred " .. tostring(doneEvent) .. " for XGUI post-init")
+                    ULibCompat.State.ulxDoneLoadingFired = true
+                    pcall(_G.hook.Call, doneEvent, nil)
+                end
+            end)
         end
     end
 
@@ -1157,6 +1338,11 @@ function ULibCompat.PostInit(bundle)
     end
 
     ULibCompat.SyncPlayers(bundle)
+    timer.Simple(0.5, function()
+        if not bundle.Unloaded then
+            VerifyULibWiring(bundle)
+        end
+    end)
 end
 
 --------------------------------------------------------------------------------
@@ -1216,8 +1402,18 @@ function ULibCompat.GetStatus()
     local xguiInstalled   = xguiLoaded and (_G.xgui.isInstalled == true) or false
     local xguiAnchorValid = xguiLoaded and IsValid(_G.xgui.anchor) or false
     local xguiAnchorVis   = xguiAnchorValid and _G.xgui.anchor:IsVisible() or false
+    local xguiAnchorAlpha = xguiAnchorValid and _G.xgui.anchor:GetAlpha() or -1
+    local xlibAnimState   = istable(_G.xlib) and tostring(_G.xlib.animRunning) or "n/a"
     local hasMenuSayCmd   = ulibLoaded and istable(_G.ULib.sayCmds) and (_G.ULib.sayCmds["!menu "] ~= nil) or false
     local hasXGuiSvCmds   = xguiLoaded and istable(_G.xgui.cmds) and (_G.xgui.cmds["getInstalled"] ~= nil) or false
+    local hasCmdRoute     = HasConCommand("_u")
+    local hasCmdULX       = HasConCommand("ulx")
+    local hasCmdXGUI      = HasConCommand("_xgui")
+    local hasCmdClReady   = HasConCommand("ulib_cl_ready")
+    local hasURPCReceiver = CLIENT and HasNetReceiver("URPC") or false
+    local hasAddUserCmd   = ulibLoaded and istable(_G.ULib.cmds) and istable(_G.ULib.cmds.translatedCmds) and (_G.ULib.cmds.translatedCmds["ulx adduser"] ~= nil) or false
+    local uclGroupCount   = (ulibLoaded and istable(_G.ULib.ucl) and istable(_G.ULib.ucl.groups)) and table.Count(_G.ULib.ucl.groups) or 0
+    local uclAuthedCount  = (ulibLoaded and istable(_G.ULib.ucl) and istable(_G.ULib.ucl.authed)) and table.Count(_G.ULib.ucl.authed) or 0
 
     local uclClientAuthed = false
     if CLIENT and ulibLoaded and istable(_G.ULib.ucl) and istable(_G.ULib.ucl.authed) then
@@ -1234,10 +1430,21 @@ function ULibCompat.GetStatus()
         xguiInstalled = xguiInstalled,
         xguiAnchorValid = xguiAnchorValid,
         xguiAnchorVis = xguiAnchorVis,
+        xguiAnchorAlpha = xguiAnchorAlpha,
+        xlibAnimState = xlibAnimState,
         hasMenuSayCmd = hasMenuSayCmd,
         hasPlayerSayHook = hasPlayerSayHook,
         hasXGuiSvCmds = hasXGuiSvCmds,
+        hasCmdRoute = hasCmdRoute,
+        hasCmdULX = hasCmdULX,
+        hasCmdXGUI = hasCmdXGUI,
+        hasCmdClReady = hasCmdClReady,
+        hasURPCReceiver = hasURPCReceiver,
+        hasAddUserCmd = hasAddUserCmd,
+        uclGroupCount = uclGroupCount,
+        uclAuthedCount = uclAuthedCount,
         uclClientAuthed = uclClientAuthed,
+        ulxDoneLoadingFired = ULibCompat.State.ulxDoneLoadingFired == true,
         hasULibHookLib = hasULibHookLib,
         hookCounts = counts,
         reinitCount = ULibCompat.State.hookReinitCount,
@@ -1249,23 +1456,50 @@ function ULibCompat.GetStatus()
 end
 
 concommand.Add("hotloader_ulib_status", function(ply)
-    if SERVER and IsValid(ply) and not ply:IsSuperAdmin() then return end
+    if SERVER and IsValid(ply) and not ply:IsSuperAdmin() and not ply:IsListenServerHost() then return end
 
     local st = ULibCompat.GetStatus()
     local realm = SERVER and "SERVER" or "CLIENT"
 
     TBH.Msg("=== ULib / ULX Compatibility Status (" .. realm .. ") ===")
     TBH.Msg("  ULib loaded:        " .. tostring(st.ulibLoaded) .. (st.ulibLoaded and _G.ULib.VERSION and (" (v" .. tostring(_G.ULib.VERSION) .. ")") or ""))
-    TBH.Msg("  ULX loaded:         " .. tostring(st.ulxLoaded))
+    TBH.Msg("  ULX loaded:         " .. tostring(st.ulxLoaded) .. " (adduser=" .. tostring(st.hasAddUserCmd) .. ", ulxDone=" .. tostring(st.ulxDoneLoadingFired) .. ")")
     TBH.Msg("  XGUI loaded:        " .. tostring(st.xguiLoaded))
+    TBH.Msg("  UCL tables:         groups=" .. tostring(st.uclGroupCount) .. ", authed=" .. tostring(st.uclAuthedCount))
     TBH.Msg("  ULib hook library:  " .. tostring(st.hasULibHookLib) .. " (reinits=" .. st.reinitCount .. ", lastMigrated=" .. st.lastMigrated .. ")")
     TBH.Msg(string.format("  Hooks total=%d  [MON_HI=%d, HI=%d, NORM=%d, LO=%d, MON_LO=%d]",
         st.hookCounts.total, st.hookCounts[-2] or 0, st.hookCounts[-1] or 0, st.hookCounts[0] or 0, st.hookCounts[1] or 0, st.hookCounts[2] or 0))
     TBH.Msg("  Modules executed:   " .. tostring(st.loadedModules))
     if SERVER then
-        TBH.Msg("  XGUI server ready:  !menu=" .. tostring(st.hasMenuSayCmd) .. ", sayHook=" .. tostring(st.hasPlayerSayHook) .. ", _xgui=" .. tostring(st.hasXGuiSvCmds))
+        TBH.Msg("  Commands:           ulx=" .. tostring(st.hasCmdULX) .. ", _u=" .. tostring(st.hasCmdRoute) .. ", _xgui=" .. tostring(st.hasCmdXGUI) .. ", ulib_cl_ready=" .. tostring(st.hasCmdClReady))
+        TBH.Msg("  XGUI server ready:  !menu=" .. tostring(st.hasMenuSayCmd) .. ", sayHook=" .. tostring(st.hasPlayerSayHook) .. ", _xguiCmd=" .. tostring(st.hasXGuiSvCmds))
         TBH.Msg("  Deferred RPCs:      buffered=" .. tostring(st.rpcBuffered) .. ", flushed=" .. tostring(st.rpcFlushed))
     else
-        TBH.Msg("  XGUI client ready:  initialized=" .. tostring(st.xguiInitialized) .. ", installed=" .. tostring(st.xguiInstalled) .. ", anchor=" .. tostring(st.xguiAnchorValid) .. ", visible=" .. tostring(st.xguiAnchorVis) .. ", uclAuthed=" .. tostring(st.uclClientAuthed))
+        TBH.Msg("  Commands/Net:       ulx=" .. tostring(st.hasCmdULX) .. ", URPC=" .. tostring(st.hasURPCReceiver))
+        TBH.Msg("  XGUI client ready:  initialized=" .. tostring(st.xguiInitialized) .. ", installed=" .. tostring(st.xguiInstalled) .. ", anchor=" .. tostring(st.xguiAnchorValid) .. ", visible=" .. tostring(st.xguiAnchorVis) .. ", alpha=" .. tostring(st.xguiAnchorAlpha) .. ", anim=" .. tostring(st.xlibAnimState) .. ", uclAuthed=" .. tostring(st.uclClientAuthed))
+    end
+end)
+
+-- Server: show where ULib RPC delivery stands (use when the XGUI menu says "Waiting for server")
+concommand.Add("hotloader_rpcstatus", function(ply)
+    if SERVER and IsValid(ply) and not ply:IsSuperAdmin() then return end
+    if not SERVER then return end
+
+    local st = ULibCompat.State or {}
+    MsgN(string.format("[Hotloader] ULib RPC: buffered=%d flushed=%d dropped=%d  wrapperInstalled=%s",
+        st.rpcBuffered or 0, st.rpcFlushed or 0, st.rpcDropped or 0,
+        tostring(ULibCompat.RPCWrapper ~= nil and istable(_G.ULib) and _G.ULib.clientRPC == ULibCompat.RPCWrapper)))
+
+    local now = SysTime()
+    for _, p in ipairs(player.GetAll()) do
+        local q = ULibCompat.PendingRPCs and ULibCompat.PendingRPCs[p]
+        local pend = {}
+        local pmap = ULibCompat.PendingSync and ULibCompat.PendingSync[p]
+        if istable(pmap) then
+            for wsid, exp in pairs(pmap) do
+                if exp > now then pend[#pend + 1] = tostring(wsid) .. " (" .. math.Round(exp - now, 1) .. "s)" end
+            end
+        end
+        MsgN(string.format("  %s: queued=%d pendingBundles=[%s]", p:Nick(), istable(q) and #q or 0, table.concat(pend, ", ")))
     end
 end)

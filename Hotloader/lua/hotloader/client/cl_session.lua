@@ -42,9 +42,63 @@ TBH.CVarRefreshMaterials = GetConVar("hotloader_refresh_materials") or CreateCli
     "Part of hotloader_refresh_content: also reload the addon's materials."
 )
 
+TBH.CVarAutoRetry = GetConVar("hotloader_auto_retry") or CreateClientConVar(
+    "hotloader_auto_retry", "0", true, false,
+    "Automatically force-reload a requested addon if the server does not answer within 45s."
+)
+
+local PumpHostRetry
+
 local function IsLiveMounted(wsid)
     local m = TBH.Client.Mounted and TBH.Client.Mounted[wsid]
     return istable(m) and not m.unloaded
+end
+
+-- Clear pending watchdog/queue state when an addon is unloaded, cancelled, or fails.
+-- Without this, TBH.RequestWatchdog sees entry.requested=true with IsLiveMounted()=false
+-- and automatically fires force-reload 45s later.
+local function ClearPendingRequest(wsid, markUnloaded)
+    if not wsid then return end
+
+    local known = TBH.Client.Known and TBH.Client.Known[wsid]
+    if istable(known) then
+        known.requested = nil
+        known.autoForce = nil
+        if markUnloaded then
+            known.unloaded = true
+        end
+    end
+
+    if TBH.Client.AutoLoadMap then
+        TBH.Client.AutoLoadMap[wsid] = nil
+    end
+
+    timer.Remove("TBH.HostGo." .. wsid)
+    timer.Remove("TBH.HostGuard." .. wsid)
+    if TBH.Client.HostGo then
+        TBH.Client.HostGo[wsid] = nil
+    end
+
+    if istable(TBH.Client.HostRetry) then
+        for i = #TBH.Client.HostRetry, 1, -1 do
+            if TBH.Client.HostRetry[i] and TBH.Client.HostRetry[i].wsid == wsid then
+                table.remove(TBH.Client.HostRetry, i)
+            end
+        end
+    end
+
+    if istable(TBH.Client.Queue) then
+        for i = #TBH.Client.Queue, 1, -1 do
+            if TBH.Client.Queue[i] and TBH.Client.Queue[i].wsid == wsid then
+                table.remove(TBH.Client.Queue, i)
+            end
+        end
+    end
+
+    if markUnloaded and TBH.Client.HostLoading == wsid then
+        TBH.Client.HostLoading = nil
+        if isfunction(PumpHostRetry) then PumpHostRetry() end
+    end
 end
 
 --------------------------------------------------------------------------------
@@ -85,6 +139,7 @@ function TBH.UnloadAllMounted(reason)
         end
 
         if entry then entry.unloaded = true end
+        ClearPendingRequest(wsid, true)
 
         if hasModule then
             for _ = 1, 6 do
@@ -144,6 +199,7 @@ local function UnloadHotloadedSession(reason)
         end
 
         if entry then entry.unloaded = true end
+        ClearPendingRequest(wsid, true)
 
         if hasModule then
             for _ = 1, 6 do
@@ -781,6 +837,12 @@ TBH.Net:Receive("forcereload", function()
     end
 
     TBH.Client.Mounted[wsid] = nil
+    timer.Remove("TBH.HostGo." .. wsid)
+    timer.Remove("TBH.HostGuard." .. wsid)
+    if TBH.Client.HostGo then TBH.Client.HostGo[wsid] = nil end
+    if istable(TBH.Client.Known[wsid]) then
+        TBH.Client.Known[wsid].autoForce = 0
+    end
 
     if TBH.Client.HostLoading == wsid and not (TBH.DLToasts and IsValid(TBH.DLToasts[wsid])) then
         TBH.Client.HostLoading = nil
@@ -975,9 +1037,7 @@ TBH.Net:Receive("unload", function()
         entry.unloaded = true
     end
 
-    if istable(TBH.Client.Known[wsid]) then
-        TBH.Client.Known[wsid].unloaded = true
-    end
+    ClearPendingRequest(wsid, true)
 
     hook.Run("TBH.ClientListChanged")
 end)
@@ -1024,9 +1084,7 @@ TBH.Net:Receive("fullunload", function()
         entry.unloaded = true
     end
 
-    if istable(TBH.Client.Known[wsid]) then
-        TBH.Client.Known[wsid].unloaded = true
-    end
+    ClearPendingRequest(wsid, true)
 
     if ClientHasUnmountModule() then
         local removed = false
@@ -1083,7 +1141,7 @@ end)
 
 local StartHostDownload
 
-local function PumpHostRetry()
+PumpHostRetry = function()
     if TBH.Client.HostLoading ~= nil then return end
     if not TBH.Client.HostRetry then return end
 
@@ -1116,6 +1174,7 @@ StartHostDownload = function(wsid, titleHint)
     local function HostFail(reason)
         if TBH.Client.HostLoading ~= wsid then return end
         TBH.Client.HostLoading = nil
+        ClearPendingRequest(wsid, false)
         PumpHostRetry()
 
         TBH.Diag("[client] host download FAILED: " .. tostring(reason))
@@ -1408,6 +1467,8 @@ end
 function TBH.RequestUnload(wsid, removeEntities)
     if not TBH.IsValidWSID(wsid) then return end
 
+    ClearPendingRequest(wsid, false)
+
     TBH.Net:Start("unloadreq")
     net.WriteString(wsid)
     net.WriteBool(removeEntities or false)
@@ -1416,6 +1477,8 @@ end
 
 function TBH.RequestFullUnload(wsid, removeEntities)
     if not TBH.IsValidWSID(wsid) then return end
+
+    ClearPendingRequest(wsid, false)
 
     TBH.Net:Start("fullunloadreq")
     net.WriteString(wsid)
@@ -1566,7 +1629,7 @@ timer.Create("TBH.RequestWatchdog", 5, 0, function()
     local now = os.time()
 
     for wsid, entry in pairs(TBH.Client.Known or {}) do
-        if istable(entry) and entry.requested and not IsLiveMounted(wsid) then
+        if istable(entry) and entry.requested and not entry.unloaded and not IsLiveMounted(wsid) then
             local alive = TBH.Client.HostLoading ~= nil
                 or TBH.Client.Current ~= nil
                 or (TBH.DLToasts and next(TBH.DLToasts) ~= nil)
@@ -1583,15 +1646,25 @@ timer.Create("TBH.RequestWatchdog", 5, 0, function()
             if alive then
                 entry.time = now
             elseif now - (entry.time or now) >= AUTO_FORCE_AFTER then
-                entry.autoForce = (entry.autoForce or 0) + 1
-                entry.time = now
+                if TBH.CVarAutoRetry and TBH.CVarAutoRetry:GetBool() then
+                    entry.autoForce = (entry.autoForce or 0) + 1
+                    entry.time = now
 
-                if entry.autoForce <= AUTO_FORCE_MAX then
-                    TBH.NotifyLocally("No answer for \"" .. tostring(entry.title or wsid) .. "\" after " .. AUTO_FORCE_AFTER .. "s - forcing an addon reload automatically (" .. entry.autoForce .. "/" .. AUTO_FORCE_MAX .. ")", 3, 6)
-                    TBH.Diag("[client] request watchdog: no answer for " .. tostring(wsid) .. " - auto force reload " .. entry.autoForce)
-                    TBH.RequestForceReload(wsid, entry.title)
-                elseif entry.autoForce == AUTO_FORCE_MAX + 1 then
-                    TBH.NotifyLocally("Still no answer for \"" .. tostring(entry.title or wsid) .. "\" - check the Activity feed, or right-click it -> Force addon reload", 2, 8)
+                    if entry.autoForce <= AUTO_FORCE_MAX then
+                        TBH.NotifyLocally("No answer for \"" .. tostring(entry.title or wsid) .. "\" after " .. AUTO_FORCE_AFTER .. "s - forcing an addon reload automatically (" .. entry.autoForce .. "/" .. AUTO_FORCE_MAX .. ")", 3, 6)
+                        TBH.Diag("[client] request watchdog: no answer for " .. tostring(wsid) .. " - auto force reload " .. entry.autoForce)
+                        TBH.RequestForceReload(wsid, entry.title)
+                    elseif entry.autoForce == AUTO_FORCE_MAX + 1 then
+                        entry.requested = nil
+                        TBH.NotifyLocally("Still no answer for \"" .. tostring(entry.title or wsid) .. "\" - check the Activity feed, or right-click it -> Force addon reload", 2, 8)
+                    end
+                else
+                    entry.requested = nil
+                    entry.autoForce = nil
+                    entry.time = now
+                    TBH.Diag("[client] request watchdog: no answer for " .. tostring(wsid) .. " after " .. AUTO_FORCE_AFTER .. "s (auto-retry disabled)")
+                    TBH.NotifyLocally("No answer for \"" .. tostring(entry.title or wsid) .. "\" after " .. AUTO_FORCE_AFTER .. "s - auto-retry is off (right-click it -> Force addon reload if needed)", 3, 6)
+                    hook.Run("TBH.ClientListChanged")
                 end
             end
         end

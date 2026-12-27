@@ -833,8 +833,10 @@ function TBH.Server.Request(ply, input, includeReqs, titleHint)
     local title = (isstring(titleHint) and titleHint ~= "") and titleHint or nil
 
     if not TBH.ServerCanUGC and game.IsDedicated() then
-        StatusTo(ply, "The gmsv_workshop module is not installed - dedicated servers need it to download addons!", 2)
-        TBH.LogError("Hotload requested but gmsv_workshop is missing.")
+        local wsFile = TBH.ModuleFileName("workshop", "gmsv")
+        local why = TBH.WorkshopLoadError and (" (" .. tostring(TBH.WorkshopLoadError) .. ")") or ""
+        StatusTo(ply, "Dedicated server needs " .. wsFile .. " loaded to download addons" .. why, 2)
+        TBH.LogError("Hotload requested but " .. wsFile .. " is not active" .. why)
         return
     end
 
@@ -968,9 +970,14 @@ function TBH.Server.Request(ply, input, includeReqs, titleHint)
     local function EnqueueCollectionMembers(colTitle, members)
         TBH.DiagState.CollectionConfirmed = true
 
-        if not TBH.ServerCanUGC and not game.SinglePlayer() then
-            TBH.Diag("[server] collection REFUSED: gmsv_workshop missing")
-            StatusTo(ply, "Collection hotloading needs the gmsv_workshop module on dedicated/multiplayer servers.", 2)
+        if not TBH.ServerCanUGC and game.IsDedicated() then
+            local wsFile = TBH.ModuleFileName("workshop", "gmsv")
+            TBH.Diag("[server] collection REFUSED: " .. wsFile .. " not active on dedicated server")
+            StatusTo(ply, "Collection hotloading needs " .. wsFile .. " on dedicated servers.", 2)
+            return
+        end
+        if not TBH.ServerCanUGC and not IsValid(FindHostPlayer()) then
+            StatusTo(ply, "Host player not found yet - try again in a few seconds", 3)
             return
         end
 
@@ -1649,6 +1656,9 @@ local function TryUnmountServerGMA(wsid, sampleFile)
             break
         end
 
+        if ok and not dispatched and isstring(msg) and (string_find(msg, "not in the engine", 1, true) or string_find(msg, "engine not ready", 1, true)) then
+            break
+        end
         if ok and dispatched and msg == "not-mounted" then
             break
         end
@@ -1809,6 +1819,7 @@ TBH.Net:Receive("hello", function(_, ply)
     net.WriteUInt(math.Clamp(table.Count(TBH.Server.Mounted), 0, 65535), 16)
     net.WriteString(TBH.Version)
     net.WriteUInt(math.Clamp(TBH.CVarBatchDelay:GetInt(), 0, 255), 8)
+    TBH.EnsureServerUnmountProbe()
     net.WriteBool(TBH.ServerCanUnmount or false)
     net.Send(ply)
 
@@ -1828,11 +1839,17 @@ function TBH.ServerStartup()
         if TBH.ServerCanUGC then
             MsgC(TBH.Colors.ok, "   gmsv_workshop module: LOADED - server-side downloads enabled\n")
         elseif game.IsDedicated() then
-            MsgC(TBH.Colors.error, "   gmsv_workshop module: MISSING (dedicated server!)\n")
+            local wsFile = TBH.ModuleFileName("workshop", "gmsv")
+            if TBH.WorkshopInstalled then
+                MsgC(TBH.Colors.error, "   " .. wsFile .. ": FOUND but FAILED TO LOAD (" .. tostring(TBH.WorkshopLoadError or "unknown") .. ")\n")
+            else
+                MsgC(TBH.Colors.error, "   " .. wsFile .. ": MISSING (dedicated server requires it in garrysmod/lua/bin)\n")
+            end
         elseif game.SinglePlayer() then
-            MsgC(TBH.Colors.ok, "   Singleplayer mode: listen-host route active\n")
+            MsgC(TBH.Colors.ok, "   Singleplayer mode: listen-host route active (gmsv_workshop not needed)\n")
         else
-            MsgC(TBH.Colors.warn, "   gmsv_workshop module: not installed (listen host fallback active)\n")
+            local wsNote = TBH.WorkshopInstalled and "detected on disk; used on dedicated servers only" or "only needed on dedicated servers"
+            MsgC(TBH.Colors.ok, "   Listen server: listen-host route active (gmsv_workshop " .. wsNote .. ")\n")
         end
 
         local gmInfo = TBH.GetGamemodeInfo()
@@ -1842,7 +1859,7 @@ function TBH.ServerStartup()
             MsgC(TBH.Colors.warn, "   Game mode: " .. gmInfo.name .. " (" .. gmInfo.folder .. ")\n")
         end
 
-        MsgC(TBH.Colors.text, "   Commands: hotloader_hotload | hotloader_stats | hotloader_ulib_status | hotloader_list\n")
+        MsgC(TBH.Colors.text, "   Commands: hotloader_hotload | hotloader_stats | hotloader_workshop_status | hotloader_unmountdiag\n")
         MsgC(TBH.Colors.tag, "  ============================================================\n\n")
     end)
 end
